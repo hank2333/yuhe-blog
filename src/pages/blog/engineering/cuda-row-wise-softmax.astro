@@ -1,0 +1,177 @@
+---
+import BaseLayout from "../../../layouts/BaseLayout.astro";
+import { Code } from "astro:components";
+
+const title = "手写 CUDA Softmax：两次归约，中间等谁？";
+const kernel = `#include <cuda_runtime.h>
+#include <cmath>
+
+constexpr int BLOCK_SIZE = 256;
+
+__global__ void softmax(const float* X, float* Y, int N) {
+    __shared__ float share[BLOCK_SIZE];
+    const auto* x = X + static_cast<size_t>(blockIdx.x) * N;
+    auto* y = Y + static_cast<size_t>(blockIdx.x) * N;
+    const int tid = threadIdx.x;
+
+    float localMax = -INFINITY;
+    for (size_t col = tid; col < static_cast<size_t>(N); col += blockDim.x) {
+        localMax = fmaxf(localMax, x[col]);
+    }
+    share[tid] = localMax;
+    __syncthreads();
+
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            share[tid] = fmaxf(share[tid], share[tid + stride]);
+        }
+        __syncthreads();
+    }
+    const float rowMax = share[0];
+    __syncthreads();
+
+    float localSum = 0.0f;
+    for (size_t col = tid; col < static_cast<size_t>(N); col += blockDim.x) {
+        localSum += expf(x[col] - rowMax);
+    }
+    share[tid] = localSum;
+    __syncthreads();
+
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            share[tid] += share[tid + stride];
+        }
+        __syncthreads();
+    }
+    const float rowSum = share[0];
+    for (size_t col = tid; col < static_cast<size_t>(N); col += blockDim.x) {
+        y[col] = expf(x[col] - rowMax) / rowSum;
+    }
+}`;
+---
+
+<BaseLayout
+  title={`${title} | 赤赤的数字花园`}
+  description="从数值稳定性到共享内存复用，记录我手写 CUDA row-wise softmax 时踩的两个坑。"
+>
+  <main class="page">
+    <article class="hero post-detail">
+      <p class="eyebrow">Engineering · CUDA · C++</p>
+      <h1>{title}</h1>
+      <p class="post-meta"><time datetime="2026-12-02">2026 年 12 月 2 日</time> · 学习记录</p>
+
+      <p class="intro">
+        今天接着前面的 CUDA 练习，自己写了一遍按行算的 Softmax。公式就一行，落到代码里，
+        我在两个长得几乎一样的归约循环里踩了同一组坑。
+      </p>
+
+      <h2>先说公式，为什么要减最大值</h2>
+      <p>
+        Softmax 对一行里的每个数取指数，再除以这一行的指数和。拿 <code>[1000, 1001, 1002]</code> 举个例子，
+        直接用 FP32 算 <code>expf(1000)</code> 就会溢出，最后还会碰到无穷大除以无穷大，结果是 NaN。
+      </p>
+      <p>
+        如果每个数都减去同一个常数，分子和分母就会多出一个相同的因子，约掉以后结果一样。
+        我取这一行的最大值 <code>m</code>，上面那组数就变成了 <code>[-2, -1, 0]</code>。
+        指数最大的那项刚好是 1，其它项都小于等于 1。只要这一行非空且输入有限，分母就至少有一个 1。
+      </p>
+      <Code code={`m = max(x)
+y[i] = exp(x[i] - m) / sum(exp(x[j] - m) for j in this row)`} lang="text" />
+      <p>
+        到这里，Kernel 的顺序也定了。先归约求行最大值，拿到最大值再算指数，接着归约求和，最后才能写回每一列。
+        不同行各用各的最大值和分母，我就让一个 Block 管一行。
+      </p>
+
+      <h2>动手写的时候，两个归约都少了东西</h2>
+      <p>
+        我用了 256 个线程。<code>blockIdx.x</code> 给出行号，线程从自己的 <code>tid</code> 开始，每次往后跳 <code>blockDim.x</code> 列。
+        比如一行有 300 列，线程 0 会看第 0、256 列，线程 44 只看第 44 列。短行里没分到元素的线程也得参加归约，
+        求最大值时交一个 <code>-INFINITY</code>，求和时交一个 <code>0</code>。
+      </p>
+      <p>
+        第一版我让每个线程都去读 <code>share[tid + stride]</code>。第一轮 <code>stride</code> 是 128，
+        那线程 128 就会去读 <code>share[256]</code>，已经越过数组了。我给两段循环都补了 <code>tid &lt; stride</code>，
+        每轮只让前半段的线程合并数据。
+      </p>
+      <p>
+        另一个坑是我把同步写在了循环结束以后。第一轮里，线程 64 要更新 <code>share[64]</code>，
+        第二轮里线程 0 就要用这个值。线程 0 得等第一轮写完，所以我把 <code>__syncthreads()</code> 移到循环里面，
+        放在 <code>if</code> 外面。每轮只有一部分线程做运算，整个 Block 都得到了这里再往下走。
+      </p>
+      <p>
+        两次归约用的是同一个 <code>share</code>。求完最大值后，所有线程都要先从 <code>share[0]</code> 读出 <code>rowMax</code>，
+        线程 0 才能往这个位置写自己的 <code>localSum</code>。所以读完最大值后还有一次同步。
+        我把今天改完的 Kernel 整理在这里，行首指针单独提出来，方便看每个线程访问的是哪一列。
+        这版按连续的行主序矩阵来写，每行至少有一列，输入都是有限浮点数。
+      </p>
+      <Code code={kernel} lang="cpp" />
+
+      <h2>两个 256 是怎么对上的</h2>
+      <p>
+        写到一半我还问了一句，<code>BLOCK_SIZE</code> 和 <code>blockDim.x</code> 会不会对不上？会。
+        前者是我写在代码里的常量，决定 <code>share</code> 有多少格。后者是这次启动时实际传进去的 x 方向线程数。
+        假如我传 512，第 256 号线程写局部结果时就已经越界。这种每轮减半的归约还要求线程数是 2 的幂，
+        所以这版用 <code>softmax&lt;&lt;&lt;M, BLOCK_SIZE&gt;&gt;&gt;(d_X, d_Y, N)</code>，让启动和数组声明共用一个常量。
+      </p>
+      <p>
+        想知道显卡型号和驱动我可以看 <code>nvidia-smi</code>，程序里要查设备允许一个 Block 放多少线程，
+        就用 <code>cudaGetDeviceProperties</code> 看 <code>maxThreadsPerBlock</code>。查到的是设备上限，
+        <code>blockDim.x</code> 还是得回到启动那行看。
+        <a href="https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/cpp-language-extensions.html">CUDA 编程指南</a>
+      </p>
+
+      <h2>这次我记住了哪一个同步</h2>
+      <p>
+        以前写求和归约，我主要盯着下一轮要读谁刚写的值。这次还有反过来的一步，写之前得看旧值有没有被读完。
+        把 <code>share[0]</code> 单独拎出来看就很明白。前一刻它是整行的最大值，后一刻它只是线程 0 的一份局部和。
+        下次复用 Shared Memory，我大概会先找这两个角色在哪里交接。
+      </p>
+      <p>
+        今天写到 Kernel 主体，<code>main()</code> 还空着。下次我想先把 <code>[1, 2, 3, 4]</code> 和
+        <code>[1000, 1001, 1002, 1003]</code> 放在同一次启动里，两行应该给出一样的分布。
+        再单独跑一次 257 列的输入，专门看线程 0 多读的那一列有没有算进去。每行和接近 1 只够做个初筛，
+        最后还要跟 CPU 版逐元素比一下。
+      </p>
+
+      <p class="back-link"><a href="/yuhe-blog/blog/engineering">返回工程实践目录</a></p>
+    </article>
+  </main>
+</BaseLayout>
+
+<style>
+  .post-detail {
+    min-width: 0;
+    box-sizing: border-box;
+    width: 100%;
+  }
+
+  h2 {
+    margin: 36px 0 16px;
+    color: #2f2418;
+    line-height: 1.5;
+    font-size: 1.5rem;
+  }
+
+  a {
+    color: #795020;
+    text-underline-offset: 3px;
+  }
+
+  p code {
+    overflow-wrap: anywhere;
+    font-size: 0.9em;
+  }
+
+  :global(.post-detail pre) {
+    padding: 20px;
+    border-radius: 12px;
+    overflow-x: auto;
+    font-size: 0.88rem;
+    line-height: 1.7;
+    margin: 0 0 24px;
+  }
+
+  .back-link {
+    margin-top: 36px;
+  }
+</style>
